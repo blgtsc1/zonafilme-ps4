@@ -1,0 +1,27 @@
+# Build outputs & PS4 packages
+build/
+pkg/
+*.pkg
+*.elf
+*.oelf
+*.o
+.toolchain/
+data_zonafilme/
+
+# Node / Web preview artifacts
+node_modules/
+dist/
+coverage/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Environment / secrets
+.env*
+!.env.example

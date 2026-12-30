@@ -1,0 +1,6 @@
+{
+  "name": "ZonaFilme PS4 — OpenOrbis Homebrew Studio",
+  "description": "Proiect complet C++17 PlayStation 4 (OpenOrbis + PacBrew + FFmpeg) pentru ZonaFilme (ZNFL00001), cu simulator TV 1080p și export complet .ZIP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
