@@ -22,6 +22,9 @@ public:
     // Finds active cue at playback time (applying sync offset in seconds).
     const SubtitleCue* findCue(double timeSec, double offsetSec = 0.0) const;
 
+    // Collects all simultaneously active subtitle lines (overlapping cues, chronological order, max 4 lines).
+    std::vector<std::string> findActiveLines(double timeSec, double offsetSec = 0.0) const;
+
     // Utilities exposed for testing/diagnostics
     static bool isValidUtf8(const std::string& s);
     static std::string ensureUtf8Romanian(const std::string& raw);

@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
 #if defined(__PS4__) || defined(__ORBIS__)
     ::mkdir("/data/zonafilme", 0777);
     if (FILE* f = std::fopen("/data/zonafilme/boot.log", "w")) {
-        std::fprintf(f, "[ZonaFilme] === Boot start (v1.0.0 / ZNFL00001) ===\n");
+        std::fprintf(f, "[ZonaFilme] === Boot start (v1.0.1 / ZNFL00001) ===\n");
         std::fclose(f);
     }
     initOrbisNetOnly();

@@ -20,6 +20,7 @@ public:
     static const std::string& caCertPath();
 
     static HttpResponse get(const std::string& url, long timeoutSec = 12);
+    static HttpResponse postJson(const std::string& url, const std::string& jsonBody, long timeoutSec = 5);
     static bool downloadBytes(const std::string& url, std::vector<uint8_t>& outBytes, long timeoutSec = 15, std::string* errOut = nullptr);
     static bool downloadToFile(const std::string& url, const std::string& destPath, long timeoutSec = 15, std::string* errOut = nullptr);
 

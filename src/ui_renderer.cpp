@@ -478,17 +478,22 @@ void UiRenderer::drawToast(const std::string& message) {
 
 void UiRenderer::drawSubtitles(const SubtitleCue* cue, SubtitleSize size) {
     if (!cue || cue->lines.empty()) return;
+    drawSubtitles(cue->lines, size);
+}
+
+void UiRenderer::drawSubtitles(const std::vector<std::string>& lines, SubtitleSize size) {
+    if (lines.empty()) return;
 
     int fontSize = 36;
     if (size == SubtitleSize::Small) fontSize = 28;
     else if (size == SubtitleSize::Large) fontSize = 46;
 
     int lineH = fontSize + 10;
-    int totalH = static_cast<int>(cue->lines.size()) * lineH;
+    int totalH = static_cast<int>(lines.size()) * lineH;
     int baseY = kScreenH - kSafeMargin - 38 - totalH;
 
-    for (size_t i = 0; i < cue->lines.size(); ++i) {
-        const std::string& line = cue->lines[i];
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
         int tw = std::min(kScreenW - 220, measureTextWidth(line, fontSize, true));
         int ly = baseY + static_cast<int>(i) * lineH;
 
@@ -551,13 +556,13 @@ void UiRenderer::drawPlayerOsd(
             subtitlesEnabled ? "Pornită" : "Oprită", szTxt, cueCount);
 
         char line3[128];
-        std::snprintf(line3, sizeof(line3), "Sincronizare subtitrare: %+.1fs", subOffsetSec);
+        std::snprintf(line3, sizeof(line3), "Sincronizare subtitrare: %+.2fs", subOffsetSec);
 
         drawText("INFORMAȚII STREAM", px + 18, py + 14, 16, true, Palette::Gold);
         drawText(line1, px + 18, py + 44, 17, false, Palette::Text, 394);
         drawText(line2, px + 18, py + 76, 17, false, Palette::Text, 394);
         drawText(line3, px + 18, py + 106, 17, false, Palette::Muted, 394);
-        drawText("D-Pad Stânga/Dreapta: sync ±0.5s", px + 18, py + 134, 15, false, Palette::Muted, 394);
+        drawText("D-Pad Stânga/Dreapta: sync ±0.25s", px + 18, py + 134, 15, false, Palette::Muted, 394);
     }
 
     // Bottom OSD bar gradient scrim

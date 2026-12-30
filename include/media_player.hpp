@@ -38,17 +38,18 @@ public:
     MediaPlayer();
     ~MediaPlayer();
 
-    // Deferred network + local HTTP bridge startup (must be called AFTER SDL_Init on PS4).
+    // Deferred network + local HTTP bridge + persistent controller thread startup (AFTER SDL_Init on PS4).
     void init();
 
-    // Starts opening a stream asynchronously.
-    // If preferProxy is false, tries direct watchUrl first and falls back automatically to proxyUrl on failure/timeout (>8s).
+    // Non-blocking: immediately cancels any active session and queues the new stream.
     void open(const std::string& directUrl, const std::string& proxyUrl, bool preferProxy, double startPositionSec = 0.0);
+
+    // Non-blocking: returns immediately (< 0.1ms) so PS4 UI never freezes when exiting player!
     void stop();
 
     void togglePause();
     void setPaused(bool paused);
-    bool isPaused() const { return paused_.load(); }
+    bool isPaused() const { return paused_.load(std::memory_order_relaxed); }
 
     void seekRelative(double deltaSec);
     void seekAbsolute(double targetSec);
@@ -59,14 +60,22 @@ public:
     // Called from main render thread every frame to upload latest YUV frame and draw fullscreen 1920x1080.
     void render(SDL_Renderer* renderer, int screenW, int screenH);
 
-    PlayerState state() const { return state_.load(); }
+    PlayerState state() const { return state_.load(std::memory_order_relaxed); }
     double currentTimeSec() const;
     double durationSec() const;
-    bool hasFirstFrame() const { return hasFirstFrame_.load(); }
-    bool usingProxy() const { return usingProxy_.load(); }
+    bool hasFirstFrame() const { return hasFirstFrame_.load(std::memory_order_relaxed); }
+    bool usingProxy() const { return usingProxy_.load(std::memory_order_relaxed); }
     StreamInfo streamInfo() const;
 
 private:
+    struct PendingPlay {
+        uint64_t sessionId = 0;
+        std::string directUrl;
+        std::string proxyUrl;
+        bool preferProxy = false;
+        double startPositionSec = 0.0;
+    };
+
     struct FrameBuffer {
         int width = 0;
         int height = 0;
@@ -77,15 +86,31 @@ private:
         bool dirty = false;
     };
 
-    void decodeLoop(uint64_t sessionId, std::string directUrl, std::string proxyUrl, bool preferProxy, double startPos);
+    struct MasterClock {
+        mutable std::mutex mtx;
+        bool valid = false;
+        double basePts = 0.0;
+        double baseWallSec = 0.0;
+
+        void reset();
+        void update(double ptsSec, double nowSec);
+        void freeze(double nowSec);
+        void resume(double nowSec);
+        bool get(bool paused, double nowSec, double& outPts) const;
+    };
+
+    void controllerLoop();
+    void runSession(const PendingPlay& req);
     bool openAndPlayUrl(uint64_t sessionId, const std::string& url, bool isProxy, double startPos, std::string& errOut);
 
+    void abortActiveQueues();
     bool initAudioOutput();
     void closeAudioOutput();
-    void pushAudioPcm(const int16_t* samples, int numStereoFrames);
     void flushAudioOutput();
+    void clearFrameBuffer();
 
     std::atomic<uint64_t> sessionCounter_{0};
+    std::atomic<bool> shuttingDown_{false};
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> paused_{false};
     std::atomic<bool> hasFirstFrame_{false};
@@ -95,12 +120,24 @@ private:
     std::atomic<bool> seekRequested_{false};
     std::atomic<double> seekTargetSec_{0.0};
 
-    std::atomic<double> audioClockSec_{0.0};
     std::atomic<double> videoClockSec_{0.0};
     std::atomic<double> durationSec_{0.0};
+    MasterClock masterClock_;
 
     std::string directUrl_;
     std::string proxyUrl_;
+
+    // Command queue for persistent controller thread (non-blocking open/stop)
+    std::mutex cmdMutex_;
+    std::condition_variable cmdCv_;
+    bool hasPendingPlay_ = false;
+    PendingPlay pendingPlay_;
+    std::thread controllerThread_;
+
+    // Active PacketQueue pointers for instant non-blocking abort from stop()
+    std::mutex queueRegMutex_;
+    void* activeVideoQ_ = nullptr;
+    void* activeAudioQ_ = nullptr;
 
     mutable std::mutex infoMutex_;
     StreamInfo info_;
@@ -117,12 +154,11 @@ private:
     int texW_ = 0;
     int texH_ = 0;
 
-    std::thread decodeThread_;
-
     LocalHttpBridge bridge_;
     bool initialized_ = false;
 
-    // Unified SDL audio backend (avoids colliding with PacBrew SDL2 SceAudioOut ownership on PS4)
+    // Unified SDL audio backend protected by audioDevMutex_
+    std::mutex audioDevMutex_;
     SDL_AudioDeviceID sdlAudioDev_ = 0;
 };
 

@@ -137,6 +137,59 @@ HttpResponse HttpClient::get(const std::string& url, long timeoutSec) {
     return resp;
 }
 
+HttpResponse HttpClient::postJson(const std::string& url, const std::string& jsonBody, long timeoutSec) {
+    HttpResponse resp;
+
+    if (useDirectEngine()) {
+        std::vector<DirectHttpHeader> hdrs;
+        hdrs.push_back({"User-Agent", kBrowserUa});
+        hdrs.push_back({"Content-Type", "application/json"});
+        hdrs.push_back({"Accept", "application/json"});
+        DirectHttpResult dr = DirectHttpEngine::request(
+            "POST", url, hdrs, jsonBody, static_cast<int>(timeoutSec), true, 64 * 1024,
+            DirectAbortGroup::None, nullptr
+        );
+        if (dr.statusCode > 0) {
+            resp.statusCode = dr.statusCode;
+            resp.body = std::move(dr.body);
+            if (!dr.ok) resp.error = dr.error;
+            return resp;
+        }
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        resp.error = "Nu s-a putut inițializa libcurl";
+        return resp;
+    }
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Accept: application/json");
+
+    applyCommonCurlOpts(curl, url, timeoutSec);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonBody.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(jsonBody.size()));
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStringCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+
+    CURLcode res = curl_easy_perform(curl);
+    if (res != CURLE_OK) {
+        resp.error = curl_easy_strerror(res);
+    } else {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.statusCode);
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            resp.error = "HTTP " + std::to_string(resp.statusCode);
+        }
+    }
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return resp;
+}
+
 bool HttpClient::downloadBytes(const std::string& url, std::vector<uint8_t>& outBytes, long timeoutSec, std::string* errOut) {
     outBytes.clear();
 

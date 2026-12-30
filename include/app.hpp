@@ -9,6 +9,9 @@
 #include "ui_renderer.hpp"
 #include <SDL2/SDL.h>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -83,6 +86,10 @@ private:
     void startPlaybackMovie(const Movie& movie, bool resume);
     void startPlaybackEpisode(const Series& series, const Episode& ep, bool resume);
     void fetchSubtitleAsync(const std::string& movieSlug, const std::string& directSubUrl);
+    void enqueueBgTask(std::function<void()> task);
+    void startBgWorker();
+    void stopBgWorker();
+    void ensureVisitorIdentity();
 
     // Favorites & History
     bool isFavorite(const std::string& kind, const std::string& slug) const;
@@ -149,6 +156,10 @@ private:
     bool pendingMoviesOk_ = false;
     bool pendingSeriesOk_ = false;
     std::string pendingCatalogStatus_;
+    std::string pendingAnnouncementTitle_;
+    std::string pendingAnnouncementMsg_;
+    std::string activeAnnouncementTitle_;
+    std::string activeAnnouncementMsg_;
     std::thread catalogThread_;
     bool catalogDirty_ = false;
     std::vector<MediaCard> cachedFilteredMovies_;
@@ -232,11 +243,22 @@ private:
     uint64_t osdHideAtMs_ = 0;
     uint64_t playbackStartMs_ = 0;
     uint64_t lastProgressSaveMs_ = 0;
+    uint64_t lastLivePingMs_ = 0;
+
+    std::string visitorId_;
+    std::string sessionId_;
 
     std::mutex subtitleMutex_;
     SubtitleTrack subtitleTrack_;
     double subtitleOffsetSec_ = 0.0;
-    std::thread subtitleThread_;
+    std::atomic<uint64_t> subtitleReqId_{0};
+
+    // Single persistent background worker for non-blocking subtitles & live-stats/views pings
+    std::mutex bgMutex_;
+    std::condition_variable bgCv_;
+    std::deque<std::function<void()>> bgQueue_;
+    std::atomic<bool> bgStop_{false};
+    std::thread bgWorker_;
 
     // Toast notification
     std::string toastMsg_;

@@ -57,6 +57,7 @@ public:
 
     void drawToast(const std::string& message);
     void drawSubtitles(const SubtitleCue* cue, SubtitleSize size);
+    void drawSubtitles(const std::vector<std::string>& lines, SubtitleSize size);
     void drawPlayerOsd(
         const std::string& title,
         const std::string& subtitleInfo,

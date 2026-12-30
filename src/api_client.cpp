@@ -140,6 +140,79 @@ std::string ApiClient::normalizeZonaUrl(const std::string& rawUrl) {
     return HttpClient::resolveUrl(kBaseUrl, rawUrl);
 }
 
+bool ApiClient::shouldPreferProxyForUrl(const std::string& watchUrl) {
+    if (watchUrl.empty()) return false;
+    // Extract hostname matching zonafilme.com HlsVideoPlayer.tsx:shouldStartWithProxy
+    size_t schemeEnd = watchUrl.find("://");
+    size_t hostStart = (schemeEnd == std::string::npos) ? 0 : (schemeEnd + 3);
+    size_t hostEnd = watchUrl.find_first_of(":/?#", hostStart);
+    std::string host = watchUrl.substr(hostStart, (hostEnd == std::string::npos) ? std::string::npos : (hostEnd - hostStart));
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host.rfind("www.", 0) == 0) host = host.substr(4);
+
+    if (host == "filmm.link" || (host.size() > 11 && host.rfind(".filmm.link") == host.size() - 11)) {
+        return true;
+    }
+    // Match stf\d+.vip
+    if (host.rfind("stf", 0) == 0 && host.size() > 7 && host.rfind(".vip") == host.size() - 4) {
+        bool allDigits = true;
+        for (size_t i = 3; i < host.size() - 4; ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(host[i]))) {
+                allDigits = false;
+                break;
+            }
+        }
+        if (allDigits) return true;
+    }
+    return false;
+}
+
+bool ApiClient::fetchLatestAnnouncement(std::string& outTitle, std::string& outMessage) const {
+    outTitle.clear();
+    outMessage.clear();
+    HttpResponse resp = HttpClient::get(std::string(kBaseUrl) + "/api/announcements", 8);
+    if (!resp.ok()) return false;
+
+    JsonValue root;
+    if (!parseJson(resp.body, root)) return false;
+
+    const JsonValue& arr = root.get("announcements");
+    if (!arr.isArray() || arr.size() == 0) return false;
+
+    for (size_t i = 0; i < arr.size(); ++i) {
+        const JsonValue& it = arr.at(i);
+        if (!it.get("active").asBool(true)) continue;
+        std::string title = it.get("title").asString();
+        std::string msg = it.get("message").asString();
+        if (!title.empty() || !msg.empty()) {
+            outTitle = std::move(title);
+            outMessage = std::move(msg);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApiClient::sendLiveStats(const std::string& action, const std::string& sessionId, const std::string& visitorId,
+                              const std::string& slug, const std::string& title) const {
+    JsonValue body = JsonValue::makeObject();
+    body.set("action", JsonValue(action));
+    body.set("sessionId", JsonValue(sessionId));
+    body.set("visitorId", JsonValue(visitorId));
+    if (!slug.empty()) body.set("slug", JsonValue(slug));
+    if (!title.empty()) body.set("title", JsonValue(title));
+    HttpClient::postJson(std::string(kBaseUrl) + "/api/live-stats", body.stringify(false), 5);
+}
+
+void ApiClient::recordMovieView(const std::string& slug, const std::string& visitorId) const {
+    if (slug.empty()) return;
+    JsonValue body = JsonValue::makeObject();
+    body.set("action", JsonValue("view"));
+    body.set("slug", JsonValue(slug));
+    body.set("visitorId", JsonValue(visitorId));
+    HttpClient::postJson(std::string(kBaseUrl) + "/api/movies/stats", body.stringify(false), 5);
+}
+
 std::string ApiClient::buildHlsProxyUrl(const std::string& watchUrl) {
     if (watchUrl.empty()) return "";
     return std::string(kBaseUrl) + "/api/hls-proxy?url=" + HttpClient::urlEncode(watchUrl);

@@ -5,9 +5,11 @@
 #include <SDL2/SDL_ttf.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <fstream>
 #include <set>
 
 #if defined(__PS4__) || defined(__ORBIS__)
@@ -191,6 +193,16 @@ bool App::init() {
     appBootLog("player_.init");
     player_.init();
 
+    ensureVisitorIdentity();
+    startBgWorker();
+    {
+        std::string sid = sessionId_;
+        std::string vid = visitorId_;
+        enqueueBgTask([this, sid, vid]() {
+            api_.sendLiveStats("presence", sid, vid);
+        });
+    }
+
     appBootLog("imageCache_.start");
     imageCache_.start();
 
@@ -200,15 +212,81 @@ bool App::init() {
     return true;
 }
 
+void App::ensureVisitorIdentity() {
+    std::string idPath = dataDir_ + "/visitor.id";
+    {
+        std::ifstream ifs(idPath);
+        if (ifs.is_open()) {
+            std::getline(ifs, visitorId_);
+        }
+    }
+    if (visitorId_.size() < 8) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "ps4-%llx-%llx",
+                      static_cast<unsigned long long>(nowUnixSec()),
+                      static_cast<unsigned long long>(monotonicNowUs()));
+        visitorId_ = buf;
+        std::ofstream ofs(idPath, std::ios::trunc);
+        if (ofs.is_open()) ofs << visitorId_;
+    }
+    char sbuf[64];
+    std::snprintf(sbuf, sizeof(sbuf), "s-%s-%llx",
+                  visitorId_.c_str(),
+                  static_cast<unsigned long long>(monotonicNowUs()));
+    sessionId_ = sbuf;
+}
+
+void App::startBgWorker() {
+    bgStop_.store(false);
+    bgWorker_ = std::thread([this]() {
+        while (!bgStop_.load(std::memory_order_relaxed)) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(bgMutex_);
+                bgCv_.wait_for(lock, std::chrono::milliseconds(100), [this]() {
+                    return bgStop_.load(std::memory_order_relaxed) || !bgQueue_.empty();
+                });
+                if (bgStop_.load(std::memory_order_relaxed)) break;
+                if (bgQueue_.empty()) continue;
+                task = std::move(bgQueue_.front());
+                bgQueue_.pop_front();
+            }
+            if (task) task();
+        }
+    });
+}
+
+void App::enqueueBgTask(std::function<void()> task) {
+    if (!task || bgStop_.load(std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (bgQueue_.size() >= 32) {
+            bgQueue_.pop_front();
+        }
+        bgQueue_.push_back(std::move(task));
+    }
+    bgCv_.notify_one();
+}
+
+void App::stopBgWorker() {
+    bgStop_.store(true);
+    bgCv_.notify_all();
+    if (bgWorker_.joinable()) {
+        bgWorker_.join();
+    }
+    std::lock_guard<std::mutex> lock(bgMutex_);
+    bgQueue_.clear();
+}
+
 void App::shutdown() {
     running_ = false;
     imageCache_.setPaused(false);
     player_.stop();
 
+    stopBgWorker();
     if (catalogThread_.joinable()) catalogThread_.join();
     if (searchThread_.joinable()) searchThread_.join();
     if (detailThread_.joinable()) detailThread_.join();
-    if (subtitleThread_.joinable()) subtitleThread_.join();
 
     imageCache_.stop();
     imageCache_.clearMemory();
@@ -253,6 +331,12 @@ void App::run() {
                 }
                 catalogStatus_ = std::move(pendingCatalogStatus_);
                 pendingCatalogStatus_.clear();
+                if (!pendingAnnouncementTitle_.empty() || !pendingAnnouncementMsg_.empty()) {
+                    activeAnnouncementTitle_ = std::move(pendingAnnouncementTitle_);
+                    activeAnnouncementMsg_ = std::move(pendingAnnouncementMsg_);
+                    pendingAnnouncementTitle_.clear();
+                    pendingAnnouncementMsg_.clear();
+                }
                 shouldRebuild = true;
             }
         }
@@ -312,6 +396,8 @@ void App::startCatalogReload() {
 
         bool okM = api_.fetchMoviesCatalog(fetchedMovies, &errM);
         bool okS = api_.fetchSeriesCatalog(fetchedSeries, &errS);
+        std::string annTitle, annMsg;
+        bool okAnn = api_.fetchLatestAnnouncement(annTitle, annMsg);
 
         {
             std::lock_guard<std::mutex> lock(dataMutex_);
@@ -319,6 +405,10 @@ void App::startCatalogReload() {
             pendingSeriesOk_ = okS;
             if (okM) pendingMovies_ = std::move(fetchedMovies);
             if (okS) pendingSeries_ = std::move(fetchedSeries);
+            if (okAnn) {
+                pendingAnnouncementTitle_ = std::move(annTitle);
+                pendingAnnouncementMsg_ = std::move(annMsg);
+            }
 
             if (okM || okS) {
                 pendingCatalogStatus_.clear();
@@ -334,6 +424,11 @@ void App::startCatalogReload() {
 }
 
 void App::rebuildDerivedLists() {
+    // Ensure newest movies appear first so Home Hero Banner matches zonafilme.com
+    std::sort(movies_.begin(), movies_.end(), [](const Movie& a, const Movie& b) {
+        return a.createdAtIso > b.createdAtIso;
+    });
+
     // Extract dynamic genres
     std::set<std::string> mg;
     for (const auto& m : movies_) {
@@ -380,20 +475,17 @@ void App::rebuildDerivedLists() {
         if (!row.items.empty()) homeRows_.push_back(std::move(row));
     }
 
-    // 2. Adăugate recent — sorted descending strictly by createdAtIso
-    if (!movies_.empty()) {
-        std::vector<const Movie*> recent;
-        recent.reserve(movies_.size());
-        for (const auto& m : movies_) recent.push_back(&m);
-        std::sort(recent.begin(), recent.end(), [](const Movie* a, const Movie* b) {
-            return a->createdAtIso > b->createdAtIso;
-        });
-
+    // 2. Adăugate recent — combines newest movies & series matching zonafilme.com
+    if (!movies_.empty() || !seriesList_.empty()) {
         HomeRow row;
         row.title = "Adăugate recent";
-        size_t limit = std::min<size_t>(recent.size(), 24);
-        for (size_t i = 0; i < limit; ++i) {
-            row.items.push_back(movieToCard(*recent[i]));
+        size_t maxM = std::min<size_t>(movies_.size(), 18);
+        for (size_t i = 0; i < maxM; ++i) {
+            row.items.push_back(movieToCard(movies_[i]));
+        }
+        size_t maxS = std::min<size_t>(seriesList_.size(), 6);
+        for (size_t i = 0; i < maxS; ++i) {
+            row.items.push_back(seriesToCard(seriesList_[i]));
         }
         homeRows_.push_back(std::move(row));
     }
@@ -763,14 +855,17 @@ void App::openMediaCard(const MediaCard& card) {
 }
 
 void App::fetchSubtitleAsync(const std::string& movieSlug, const std::string& directSubUrl) {
+    uint64_t reqId = subtitleReqId_.fetch_add(1) + 1;
     {
         std::lock_guard<std::mutex> lock(subtitleMutex_);
         subtitleTrack_.clear();
         subtitleOffsetSec_ = 0.0;
     }
-    if (subtitleThread_.joinable()) subtitleThread_.join();
 
-    subtitleThread_ = std::thread([this, movieSlug, directSubUrl]() {
+    // 100% non-blocking: enqueue onto persistent bgWorker_ (never joins on UI thread!)
+    enqueueBgTask([this, reqId, movieSlug, directSubUrl]() {
+        if (subtitleReqId_.load(std::memory_order_relaxed) != reqId) return;
+
         std::string subUrl = directSubUrl;
         if (subUrl.empty() && !movieSlug.empty()) {
             SubtitleInfo info;
@@ -778,14 +873,17 @@ void App::fetchSubtitleAsync(const std::string& movieSlug, const std::string& di
                 subUrl = info.url;
             }
         }
-        if (subUrl.empty()) return;
+        if (subUrl.empty() || subtitleReqId_.load(std::memory_order_relaxed) != reqId) return;
 
         std::string rawText;
         if (api_.downloadSubtitleText(subUrl, rawText)) {
+            if (subtitleReqId_.load(std::memory_order_relaxed) != reqId) return;
             SubtitleTrack parsed;
             if (parsed.parse(rawText)) {
                 std::lock_guard<std::mutex> lock(subtitleMutex_);
-                subtitleTrack_ = std::move(parsed);
+                if (subtitleReqId_.load(std::memory_order_relaxed) == reqId) {
+                    subtitleTrack_ = std::move(parsed);
+                }
             }
         }
     });
@@ -821,12 +919,23 @@ void App::startPlaybackMovie(const Movie& movie, bool resume) {
     osdHideAtMs_ = 0;
     playbackStartMs_ = nowMs();
     lastProgressSaveMs_ = nowMs();
+    lastLivePingMs_ = nowMs();
 
     screen_ = ScreenMode::Player;
     imageCache_.setPaused(true);
     std::string proxyUrl = ApiClient::buildHlsProxyUrl(movie.watchUrl);
-    player_.open(movie.watchUrl, proxyUrl, settings_.defaultUseProxy, startSec);
+    bool useProxy = settings_.defaultUseProxy || ApiClient::shouldPreferProxyForUrl(movie.watchUrl);
+    player_.open(movie.watchUrl, proxyUrl, useProxy, startSec);
     fetchSubtitleAsync(movie.slug, "");
+
+    std::string sid = sessionId_;
+    std::string vid = visitorId_;
+    std::string slug = movie.slug;
+    std::string title = movie.title;
+    enqueueBgTask([this, sid, vid, slug, title]() {
+        api_.sendLiveStats("watch_start", sid, vid, slug, title);
+        api_.recordMovieView(slug, vid);
+    });
 }
 
 void App::startPlaybackEpisode(const Series& series, const Episode& ep, bool resume) {
@@ -859,12 +968,22 @@ void App::startPlaybackEpisode(const Series& series, const Episode& ep, bool res
     osdHideAtMs_ = 0;
     playbackStartMs_ = nowMs();
     lastProgressSaveMs_ = nowMs();
+    lastLivePingMs_ = nowMs();
 
     screen_ = ScreenMode::Player;
     imageCache_.setPaused(true);
     std::string proxyUrl = ApiClient::buildHlsProxyUrl(ep.watchUrl);
-    player_.open(ep.watchUrl, proxyUrl, settings_.defaultUseProxy, startSec);
+    bool useProxy = settings_.defaultUseProxy || ApiClient::shouldPreferProxyForUrl(ep.watchUrl);
+    player_.open(ep.watchUrl, proxyUrl, useProxy, startSec);
     fetchSubtitleAsync("", ep.subtitleUrl);
+
+    std::string sid = sessionId_;
+    std::string vid = visitorId_;
+    std::string slug = series.slug;
+    std::string title = series.title + " " + formatSeasonEp(ep.seasonNumber, ep.episodeNumber);
+    enqueueBgTask([this, sid, vid, slug, title]() {
+        api_.sendLiveStats("watch_start", sid, vid, slug, title);
+    });
 }
 
 void App::updatePlayerOsdLifecycle() {
@@ -883,9 +1002,19 @@ void App::updatePlayerOsdLifecycle() {
         osdDetailsExpanded_ = false;
     }
 
-    // Auto-save watch progress every 15 seconds
+    // Auto-save watch progress every 15 seconds & live watching ping every 30s
     if (player_.state() == PlayerState::Playing) {
         saveCurrentPlaybackProgress(false);
+        if (now - lastLivePingMs_ >= 30000) {
+            lastLivePingMs_ = now;
+            std::string sid = sessionId_;
+            std::string vid = visitorId_;
+            std::string slug = playingSlug_;
+            std::string title = playingTitle_;
+            enqueueBgTask([this, sid, vid, slug, title]() {
+                api_.sendLiveStats("watch_ping", sid, vid, slug, title);
+            });
+        }
     }
 
     // Auto-advance to next episode on EOF for series
@@ -899,6 +1028,12 @@ void App::updatePlayerOsdLifecycle() {
                 return;
             }
         }
+        std::string sid = sessionId_;
+        std::string vid = visitorId_;
+        enqueueBgTask([this, sid, vid]() {
+            api_.sendLiveStats("watch_stop", sid, vid);
+        });
+        subtitleReqId_.fetch_add(1);
         player_.stop();
         imageCache_.setPaused(false);
         screen_ = (playingKind_ == "series") ? ScreenMode::SeriesDetail : ScreenMode::MovieDetail;
@@ -1426,6 +1561,12 @@ void App::handlePlayerAction(NavAction action) {
                 osdDetailsExpanded_ = false;
             } else {
                 saveCurrentPlaybackProgress(true);
+                std::string sid = sessionId_;
+                std::string vid = visitorId_;
+                enqueueBgTask([this, sid, vid]() {
+                    api_.sendLiveStats("watch_stop", sid, vid);
+                });
+                subtitleReqId_.fetch_add(1);
                 player_.stop();
                 imageCache_.setPaused(false);
                 screen_ = (playingKind_ == "series") ? ScreenMode::SeriesDetail : ScreenMode::MovieDetail;
@@ -1458,10 +1599,10 @@ void App::handlePlayerAction(NavAction action) {
 
         case NavAction::Left:
             if (osdVisible_) {
-                subtitleOffsetSec_ -= 0.5;
+                subtitleOffsetSec_ -= 0.25;
                 revealOsd();
                 char buf[64];
-                std::snprintf(buf, sizeof(buf), "Sincronizare subtitrare: %+.1fs", subtitleOffsetSec_);
+                std::snprintf(buf, sizeof(buf), "Sincronizare subtitrare: %+.2fs", subtitleOffsetSec_);
                 showToast(buf, 1600);
             } else {
                 player_.seekRelative(-10.0);
@@ -1471,10 +1612,10 @@ void App::handlePlayerAction(NavAction action) {
 
         case NavAction::Right:
             if (osdVisible_) {
-                subtitleOffsetSec_ += 0.5;
+                subtitleOffsetSec_ += 0.25;
                 revealOsd();
                 char buf[64];
-                std::snprintf(buf, sizeof(buf), "Sincronizare subtitrare: %+.1fs", subtitleOffsetSec_);
+                std::snprintf(buf, sizeof(buf), "Sincronizare subtitrare: %+.2fs", subtitleOffsetSec_);
                 showToast(buf, 1600);
             } else {
                 player_.seekRelative(10.0);
@@ -1574,8 +1715,22 @@ void App::renderHomeScreen() {
         return;
     }
 
-    // 16:9 Hero Banner at top
+    // Live Admin announcement bar synced from zonafilme.com/api/announcements
     int heroY = UiRenderer::kSafeMargin;
+    if (!activeAnnouncementTitle_.empty() || !activeAnnouncementMsg_.empty()) {
+        ui_.fillRect(cx, heroY, cw, 44, {28, 16, 18, 240});
+        ui_.strokeRect(cx, heroY, cw, 44, 1, Palette::Red);
+        std::string ann = activeAnnouncementTitle_;
+        if (!activeAnnouncementMsg_.empty()) {
+            if (!ann.empty()) ann += " — ";
+            ann += activeAnnouncementMsg_;
+        }
+        ui_.drawText("ANUNȚ", cx + 16, heroY + 11, 16, true, Palette::Red);
+        ui_.drawText(ann, cx + 92, heroY + 10, 18, false, Palette::Text, cw - 112);
+        heroY += 56;
+    }
+
+    // 16:9 Hero Banner at top
     int heroH = 420;
     if (!movies_.empty()) {
         const Movie& hero = movies_[0];
@@ -1893,8 +2048,18 @@ void App::renderSettingsScreen() {
     }
 
     int infoY = startY + static_cast<int>(rows.size()) * 108 + 26;
-    ui_.drawText("ZonaFilme PS4  •  Versiune 1.0.0 (01.00)  •  TITLE_ID: ZNFL00001  •  Date: " + dataDir_,
+    ui_.drawText("ZonaFilme PS4  •  Versiune 1.0.1 (01.01)  •  TITLE_ID: ZNFL00001  •  Date: " + dataDir_,
                  cx, infoY, 18, false, Palette::Muted);
+    if (!activeAnnouncementTitle_.empty() || !activeAnnouncementMsg_.empty()) {
+        std::string ann = activeAnnouncementTitle_;
+        if (!activeAnnouncementMsg_.empty()) {
+            if (!ann.empty()) ann += " — ";
+            ann += activeAnnouncementMsg_;
+        }
+        ui_.fillRect(cx, infoY + 38, cw, 52, {28, 16, 18, 240});
+        ui_.strokeRect(cx, infoY + 38, cw, 52, 1, Palette::Red);
+        ui_.drawText("ANUNȚ LIVE: " + ann, cx + 20, infoY + 52, 18, false, Palette::Text, cw - 40);
+    }
 
     ui_.drawFooterHints({{"X", "Modifică / Execută"}, {"O", "Meniu"}});
 }
@@ -2079,14 +2244,17 @@ void App::renderPlayerScreen() {
     double curSec = player_.currentTimeSec();
     double durSec = player_.durationSec();
 
-    // Romanian Subtitles rendering
+    // Romanian Subtitles rendering (multi-cue overlapping support, exact 0-based sync with zonafilme.com)
     size_t cueCount = 0;
     if (settings_.subtitlesEnabled) {
-        std::lock_guard<std::mutex> lock(subtitleMutex_);
-        cueCount = subtitleTrack_.count();
-        const SubtitleCue* cue = subtitleTrack_.findCue(curSec, subtitleOffsetSec_);
-        if (cue) {
-            ui_.drawSubtitles(cue, settings_.subtitleSize);
+        std::vector<std::string> activeLines;
+        {
+            std::lock_guard<std::mutex> lock(subtitleMutex_);
+            cueCount = subtitleTrack_.count();
+            activeLines = subtitleTrack_.findActiveLines(curSec, subtitleOffsetSec_);
+        }
+        if (!activeLines.empty()) {
+            ui_.drawSubtitles(activeLines, settings_.subtitleSize);
         }
     } else {
         std::lock_guard<std::mutex> lock(subtitleMutex_);

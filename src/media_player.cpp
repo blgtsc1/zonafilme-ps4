@@ -3,8 +3,8 @@
 #include "http_client.hpp"
 #include "ps4_clock.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <deque>
 
@@ -27,12 +27,14 @@ constexpr int kOutSampleRate = 48000;
 constexpr int kOutChannels = 2;
 constexpr double kAudioBytesPerSec = static_cast<double>(kOutSampleRate * kOutChannels * sizeof(int16_t));
 constexpr uint64_t kOpenTimeoutMs = 8000; // 8s timeout before automatic fallback to HLS proxy
-constexpr size_t kVideoQueueMax = 96;
-constexpr size_t kAudioQueueMax = 192;
+constexpr size_t kVideoQueueMax = 120;
+constexpr size_t kAudioQueueMax = 240;
 constexpr Uint32 kMaxQueuedAudioBytes = 76800; // ~400ms @ 48kHz stereo S16
 
 struct InterruptCtx {
     std::atomic<bool>* stopFlag = nullptr;
+    std::atomic<uint64_t>* activeSession = nullptr;
+    uint64_t mySession = 0;
     uint64_t deadlineMs = 0;
     bool timedOut = false;
 };
@@ -41,6 +43,7 @@ int avInterruptCallback(void* opaque) {
     auto* ctx = static_cast<InterruptCtx*>(opaque);
     if (!ctx) return 0;
     if (ctx->stopFlag && ctx->stopFlag->load(std::memory_order_relaxed)) return 1;
+    if (ctx->activeSession && ctx->activeSession->load(std::memory_order_relaxed) != ctx->mySession) return 1;
     if (ctx->deadlineMs > 0 && nowMs() >= ctx->deadlineMs) {
         ctx->timedOut = true;
         return 1;
@@ -66,7 +69,7 @@ void copyPlaneRows(uint8_t* dst, int dstStride, const uint8_t* src, int srcStrid
     }
 }
 
-// Thread-safe bounded AVPacket queue decoupling network demuxing from audio & video decoding
+// Thread-safe bounded AVPacket queue with wait_for so stop()/exit can never deadlock.
 class PacketQueue {
 public:
     explicit PacketQueue(size_t maxPackets) : maxPackets_(maxPackets) {}
@@ -77,10 +80,10 @@ public:
 
     bool push(AVPacket* srcPkt, const std::atomic<bool>& stopFlag, const std::atomic<bool>& sessionStop) {
         std::unique_lock<std::mutex> lock(mtx_);
-        cvNotFull_.wait(lock, [&]() {
-            return aborted_ || stopFlag.load(std::memory_order_relaxed) ||
-                   sessionStop.load(std::memory_order_relaxed) || queue_.size() < maxPackets_;
-        });
+        while (!aborted_ && !stopFlag.load(std::memory_order_relaxed) &&
+               !sessionStop.load(std::memory_order_relaxed) && queue_.size() >= maxPackets_) {
+            cvNotFull_.wait_for(lock, std::chrono::milliseconds(25));
+        }
         if (aborted_ || stopFlag.load(std::memory_order_relaxed) || sessionStop.load(std::memory_order_relaxed)) {
             return false;
         }
@@ -98,10 +101,10 @@ public:
     // Returns: 1 = got packet, 0 = EOF reached, -1 = aborted/stopped
     int pop(AVPacket*& outPkt, const std::atomic<bool>& stopFlag, const std::atomic<bool>& sessionStop) {
         std::unique_lock<std::mutex> lock(mtx_);
-        cvNotEmpty_.wait(lock, [&]() {
-            return aborted_ || eof_ || stopFlag.load(std::memory_order_relaxed) ||
-                   sessionStop.load(std::memory_order_relaxed) || !queue_.empty();
-        });
+        while (!aborted_ && !eof_ && !stopFlag.load(std::memory_order_relaxed) &&
+               !sessionStop.load(std::memory_order_relaxed) && queue_.empty()) {
+            cvNotEmpty_.wait_for(lock, std::chrono::milliseconds(25));
+        }
         if (aborted_ || stopFlag.load(std::memory_order_relaxed) || sessionStop.load(std::memory_order_relaxed)) {
             return -1;
         }
@@ -150,17 +153,71 @@ private:
 
 } // namespace
 
+// ----------------------------------------------------------------------------
+// Smooth Interpolated MasterAudioClock (0-based normalized media timeline)
+// ----------------------------------------------------------------------------
+void MediaPlayer::MasterClock::reset() {
+    std::lock_guard<std::mutex> lock(mtx);
+    valid = false;
+    basePts = 0.0;
+    baseWallSec = 0.0;
+}
+
+void MediaPlayer::MasterClock::update(double ptsSec, double nowSec) {
+    std::lock_guard<std::mutex> lock(mtx);
+    valid = true;
+    basePts = std::max(0.0, ptsSec);
+    baseWallSec = nowSec;
+}
+
+void MediaPlayer::MasterClock::freeze(double nowSec) {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!valid) return;
+    double elapsed = std::clamp(nowSec - baseWallSec, 0.0, 0.5);
+    basePts += elapsed;
+    baseWallSec = nowSec;
+}
+
+void MediaPlayer::MasterClock::resume(double nowSec) {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!valid) return;
+    baseWallSec = nowSec;
+}
+
+bool MediaPlayer::MasterClock::get(bool paused, double nowSec, double& outPts) const {
+    std::lock_guard<std::mutex> lock(mtx);
+    if (!valid) return false;
+    if (paused) {
+        outPts = basePts;
+    } else {
+        double elapsed = std::clamp(nowSec - baseWallSec, 0.0, 0.5);
+        outPts = basePts + elapsed;
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// MediaPlayer Lifecycle (100% non-blocking open() & stop() on UI thread)
+// ----------------------------------------------------------------------------
 MediaPlayer::MediaPlayer() = default;
 
 void MediaPlayer::init() {
     if (initialized_) return;
     initialized_ = true;
+    shuttingDown_.store(false);
     avformat_network_init();
     bridge_.start();
+    controllerThread_ = std::thread(&MediaPlayer::controllerLoop, this);
 }
 
 MediaPlayer::~MediaPlayer() {
+    shuttingDown_.store(true);
     stop();
+    cmdCv_.notify_all();
+    if (controllerThread_.joinable()) {
+        controllerThread_.join();
+    }
+    closeAudioOutput();
     bridge_.stop();
     if (yuvTexture_) {
         SDL_DestroyTexture(yuvTexture_);
@@ -172,22 +229,47 @@ MediaPlayer::~MediaPlayer() {
     }
 }
 
+void MediaPlayer::abortActiveQueues() {
+    std::lock_guard<std::mutex> lock(queueRegMutex_);
+    if (activeVideoQ_) static_cast<PacketQueue*>(activeVideoQ_)->abort();
+    if (activeAudioQ_) static_cast<PacketQueue*>(activeAudioQ_)->abort();
+}
+
+void MediaPlayer::clearFrameBuffer() {
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    frameBuf_.width = 0;
+    frameBuf_.height = 0;
+    frameBuf_.ptsSec = 0.0;
+    frameBuf_.dirty = false;
+    frameBuf_.yPlane.clear();
+    frameBuf_.uPlane.clear();
+    frameBuf_.vPlane.clear();
+}
+
 void MediaPlayer::open(const std::string& directUrl, const std::string& proxyUrl, bool preferProxy, double startPositionSec) {
     init();
-    stop();
-    bridge_.cancelActiveStreams();
+    uint64_t sid = 0;
+    {
+        std::lock_guard<std::mutex> lock(cmdMutex_);
+        sid = sessionCounter_.fetch_add(1) + 1;
+        stopRequested_.store(true);
+        paused_.store(false);
+        seekRequested_.store(false);
+        hasFirstFrame_.store(false);
+        directUrl_ = directUrl;
+        proxyUrl_ = proxyUrl;
+        usingProxy_.store(preferProxy);
+        pendingPlay_ = PendingPlay{sid, directUrl, proxyUrl, preferProxy, std::max(0.0, startPositionSec)};
+        hasPendingPlay_ = true;
+    }
 
-    directUrl_ = directUrl;
-    proxyUrl_ = proxyUrl;
-    stopRequested_.store(false);
-    paused_.store(false);
-    hasFirstFrame_.store(false);
-    seekRequested_.store(false);
-    usingProxy_.store(preferProxy);
-    audioClockSec_.store(startPositionSec);
-    videoClockSec_.store(startPositionSec);
+    abortActiveQueues();
+    bridge_.cancelActiveStreams();
+    flushAudioOutput();
+    masterClock_.reset();
+    videoClockSec_.store(std::max(0.0, startPositionSec));
     durationSec_.store(0.0);
-    state_.store(PlayerState::Opening);
+    clearFrameBuffer();
 
     {
         std::lock_guard<std::mutex> lock(infoMutex_);
@@ -196,38 +278,55 @@ void MediaPlayer::open(const std::string& directUrl, const std::string& proxyUrl
         info_.activeUrl = preferProxy ? proxyUrl : directUrl;
     }
 
-    uint64_t sid = ++sessionCounter_;
-    decodeThread_ = std::thread(&MediaPlayer::decodeLoop, this, sid, directUrl, proxyUrl, preferProxy, startPositionSec);
+    state_.store(PlayerState::Opening);
+    cmdCv_.notify_one();
 }
 
 void MediaPlayer::stop() {
-    stopRequested_.store(true);
-    bridge_.cancelActiveStreams();
-    if (decodeThread_.joinable()) {
-        decodeThread_.join();
+    // 100% non-blocking: returns in < 0.1ms so pressing Back (O) on PS4 never freezes UI!
+    {
+        std::lock_guard<std::mutex> lock(cmdMutex_);
+        sessionCounter_.fetch_add(1);
+        stopRequested_.store(true);
+        paused_.store(false);
+        seekRequested_.store(false);
+        hasPendingPlay_ = false;
     }
-    closeAudioOutput();
-    state_.store(PlayerState::Idle);
+    abortActiveQueues();
+    bridge_.cancelActiveStreams();
+    {
+        std::lock_guard<std::mutex> lock(audioDevMutex_);
+        if (sdlAudioDev_ != 0) {
+            SDL_PauseAudioDevice(sdlAudioDev_, 1);
+            SDL_ClearQueuedAudio(sdlAudioDev_);
+        }
+    }
+    masterClock_.reset();
     hasFirstFrame_.store(false);
-
-    std::lock_guard<std::mutex> lock(frameMutex_);
-    frameBuf_.dirty = false;
-    frameBuf_.width = 0;
-    frameBuf_.height = 0;
+    clearFrameBuffer();
+    state_.store(PlayerState::Idle);
 }
 
 void MediaPlayer::togglePause() {
-    setPaused(!paused_.load());
+    setPaused(!paused_.load(std::memory_order_relaxed));
 }
 
 void MediaPlayer::setPaused(bool paused) {
-    paused_.store(paused);
-    PlayerState st = state_.load();
+    bool prev = paused_.exchange(paused);
+    if (paused && !prev) {
+        masterClock_.freeze(monotonicNowSec());
+    } else if (!paused && prev) {
+        masterClock_.resume(monotonicNowSec());
+    }
+
+    PlayerState st = state_.load(std::memory_order_relaxed);
     if (st == PlayerState::Playing && paused) {
         state_.store(PlayerState::Paused);
     } else if (st == PlayerState::Paused && !paused) {
         state_.store(PlayerState::Playing);
     }
+
+    std::lock_guard<std::mutex> lock(audioDevMutex_);
     if (sdlAudioDev_ != 0) {
         SDL_PauseAudioDevice(sdlAudioDev_, paused ? 1 : 0);
     }
@@ -248,22 +347,30 @@ void MediaPlayer::seekAbsolute(double targetSec) {
 }
 
 void MediaPlayer::toggleProxySource() {
-    if (directUrl_.empty() && proxyUrl_.empty()) return;
+    std::string dUrl, pUrl;
+    {
+        std::lock_guard<std::mutex> lock(cmdMutex_);
+        dUrl = directUrl_;
+        pUrl = proxyUrl_;
+    }
+    if (dUrl.empty() && pUrl.empty()) return;
     double pos = currentTimeSec();
     bool nextProxy = !usingProxy_.load();
-    if (nextProxy && proxyUrl_.empty()) return;
-    if (!nextProxy && directUrl_.empty()) return;
-    open(directUrl_, proxyUrl_, nextProxy, pos);
+    if (nextProxy && pUrl.empty()) return;
+    if (!nextProxy && dUrl.empty()) return;
+    open(dUrl, pUrl, nextProxy, pos);
 }
 
 double MediaPlayer::currentTimeSec() const {
-    double a = audioClockSec_.load();
-    double v = videoClockSec_.load();
-    return a > 0.0 ? a : v;
+    double mPts = 0.0;
+    if (masterClock_.get(paused_.load(std::memory_order_relaxed), monotonicNowSec(), mPts)) {
+        return mPts;
+    }
+    return videoClockSec_.load(std::memory_order_relaxed);
 }
 
 double MediaPlayer::durationSec() const {
-    return durationSec_.load();
+    return durationSec_.load(std::memory_order_relaxed);
 }
 
 StreamInfo MediaPlayer::streamInfo() const {
@@ -272,7 +379,12 @@ StreamInfo MediaPlayer::streamInfo() const {
 }
 
 bool MediaPlayer::initAudioOutput() {
-    closeAudioOutput();
+    std::lock_guard<std::mutex> lock(audioDevMutex_);
+    if (sdlAudioDev_ != 0) {
+        SDL_ClearQueuedAudio(sdlAudioDev_);
+        SDL_PauseAudioDevice(sdlAudioDev_, paused_.load(std::memory_order_relaxed) ? 1 : 0);
+        return true;
+    }
     SDL_AudioSpec want{}, have{};
     want.freq = kOutSampleRate;
     want.format = AUDIO_S16LSB;
@@ -281,13 +393,14 @@ bool MediaPlayer::initAudioOutput() {
     want.callback = nullptr; // Queue mode
     sdlAudioDev_ = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (sdlAudioDev_ != 0) {
-        SDL_PauseAudioDevice(sdlAudioDev_, paused_.load() ? 1 : 0);
+        SDL_PauseAudioDevice(sdlAudioDev_, paused_.load(std::memory_order_relaxed) ? 1 : 0);
         return true;
     }
     return false;
 }
 
 void MediaPlayer::closeAudioOutput() {
+    std::lock_guard<std::mutex> lock(audioDevMutex_);
     if (sdlAudioDev_ != 0) {
         SDL_PauseAudioDevice(sdlAudioDev_, 1);
         SDL_ClearQueuedAudio(sdlAudioDev_);
@@ -297,52 +410,75 @@ void MediaPlayer::closeAudioOutput() {
 }
 
 void MediaPlayer::flushAudioOutput() {
+    std::lock_guard<std::mutex> lock(audioDevMutex_);
     if (sdlAudioDev_ != 0) {
         SDL_ClearQueuedAudio(sdlAudioDev_);
     }
 }
 
-void MediaPlayer::pushAudioPcm(const int16_t* samples, int numStereoFrames) {
-    if (!samples || numStereoFrames <= 0 || sdlAudioDev_ == 0) return;
-    while (SDL_GetQueuedAudioSize(sdlAudioDev_) > kMaxQueuedAudioBytes &&
-           !stopRequested_.load() && !paused_.load()) {
-        SDL_Delay(5);
+// ----------------------------------------------------------------------------
+// Single persistent controller thread executing queued sessions sequentially
+// ----------------------------------------------------------------------------
+void MediaPlayer::controllerLoop() {
+    while (!shuttingDown_.load()) {
+        PendingPlay req;
+        {
+            std::unique_lock<std::mutex> lock(cmdMutex_);
+            cmdCv_.wait_for(lock, std::chrono::milliseconds(50), [this]() {
+                return shuttingDown_.load() || hasPendingPlay_;
+            });
+            if (shuttingDown_.load()) break;
+            if (!hasPendingPlay_) continue;
+            req = pendingPlay_;
+            hasPendingPlay_ = false;
+            stopRequested_.store(false);
+        }
+
+        if (req.sessionId != sessionCounter_.load()) {
+            continue;
+        }
+        runSession(req);
     }
-    SDL_QueueAudio(sdlAudioDev_, samples, static_cast<Uint32>(numStereoFrames * kOutChannels * sizeof(int16_t)));
 }
 
-void MediaPlayer::decodeLoop(uint64_t sessionId, std::string directUrl, std::string proxyUrl, bool preferProxy, double startPos) {
-    std::string primaryUrl = preferProxy ? proxyUrl : directUrl;
-    std::string fallbackUrl = preferProxy ? directUrl : proxyUrl;
-    bool primaryIsProxy = preferProxy;
+void MediaPlayer::runSession(const PendingPlay& req) {
+    std::string primaryUrl = req.preferProxy ? req.proxyUrl : req.directUrl;
+    std::string fallbackUrl = req.preferProxy ? req.directUrl : req.proxyUrl;
+    bool primaryIsProxy = req.preferProxy;
 
     if (primaryUrl.empty() && !fallbackUrl.empty()) {
         primaryUrl = fallbackUrl;
         fallbackUrl.clear();
-        primaryIsProxy = !preferProxy;
+        primaryIsProxy = !req.preferProxy;
     }
 
-    std::string errMsg;
-    bool ok = openAndPlayUrl(sessionId, primaryUrl, primaryIsProxy, startPos, errMsg);
+    auto isStale = [&]() {
+        return shuttingDown_.load() || stopRequested_.load() || sessionCounter_.load() != req.sessionId;
+    };
 
-    // Automatic fallback from Direct -> HLS Proxy if Direct failed before rendering frames
-    if (!ok && !stopRequested_.load() && !fallbackUrl.empty() && !primaryIsProxy) {
+    std::string errMsg;
+    bool ok = openAndPlayUrl(req.sessionId, primaryUrl, primaryIsProxy, req.startPositionSec, errMsg);
+
+    // Automatic fallback between Direct <-> Proxy HLS if primary fails before rendering frames
+    if (!ok && !isStale() && !fallbackUrl.empty()) {
         state_.store(PlayerState::Opening);
-        usingProxy_.store(true);
+        usingProxy_.store(!primaryIsProxy);
         {
             std::lock_guard<std::mutex> lock(infoMutex_);
-            info_.usingProxy = true;
+            info_.usingProxy = !primaryIsProxy;
             info_.activeUrl = fallbackUrl;
-            info_.errorMessage = "Comutare automată pe Proxy HLS...";
+            info_.errorMessage = !primaryIsProxy
+                ? "Comutare automată pe Proxy HLS..."
+                : "Comutare automată pe flux Direct...";
         }
         std::string fallbackErr;
-        ok = openAndPlayUrl(sessionId, fallbackUrl, true, startPos, fallbackErr);
+        ok = openAndPlayUrl(req.sessionId, fallbackUrl, !primaryIsProxy, req.startPositionSec, fallbackErr);
         if (!ok) {
             errMsg = fallbackErr;
         }
     }
 
-    if (!ok && !stopRequested_.load()) {
+    if (!ok && !isStale()) {
         {
             std::lock_guard<std::mutex> lock(infoMutex_);
             info_.errorMessage = errMsg.empty() ? "Nu s-a putut deschide fluxul video" : errMsg;
@@ -357,6 +493,12 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
         return false;
     }
 
+    auto isCancelled = [&]() {
+        return shuttingDown_.load(std::memory_order_relaxed) ||
+               stopRequested_.load(std::memory_order_relaxed) ||
+               sessionCounter_.load(std::memory_order_relaxed) != sessionId;
+    };
+
     usingProxy_.store(isProxy);
     AVFormatContext* fmtCtx = avformat_alloc_context();
     if (!fmtCtx) {
@@ -366,6 +508,8 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
 
     InterruptCtx ictx;
     ictx.stopFlag = &stopRequested_;
+    ictx.activeSession = &sessionCounter_;
+    ictx.mySession = sessionId;
     ictx.deadlineMs = nowMs() + kOpenTimeoutMs;
     fmtCtx->interrupt_callback.callback = avInterruptCallback;
     fmtCtx->interrupt_callback.opaque = &ictx;
@@ -392,8 +536,10 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     int ret = avformat_open_input(&fmtCtx, openUrl.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
-        std::string bErr = useBridge ? bridge_.lastError() : "";
-        errOut = ictx.timedOut ? "Timeout (>8s) la conectare" : (!bErr.empty() ? bErr : ("Eroare deschidere: " + ffErrorStr(ret)));
+        if (!isCancelled()) {
+            std::string bErr = useBridge ? bridge_.lastError() : "";
+            errOut = ictx.timedOut ? "Timeout (>8s) la conectare" : (!bErr.empty() ? bErr : ("Eroare deschidere: " + ffErrorStr(ret)));
+        }
         avformat_free_context(fmtCtx);
         return false;
     }
@@ -401,7 +547,9 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     ictx.deadlineMs = nowMs() + kOpenTimeoutMs;
     ret = avformat_find_stream_info(fmtCtx, nullptr);
     if (ret < 0) {
-        errOut = ictx.timedOut ? "Timeout la analiza streamului" : ("Eroare stream info: " + ffErrorStr(ret));
+        if (!isCancelled()) {
+            errOut = ictx.timedOut ? "Timeout la analiza streamului" : ("Eroare stream info: " + ffErrorStr(ret));
+        }
         avformat_close_input(&fmtCtx);
         return false;
     }
@@ -488,13 +636,51 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
         }
     }
 
+    const double vTimeBase = av_q2d(vStream->time_base);
+    const double aTimeBase = (audioIdx >= 0) ? av_q2d(fmtCtx->streams[audioIdx]->time_base) : 0.0;
+
+    // ------------------------------------------------------------------
+    // CRITICAL SUBTITLE SYNC FIX: Normalize MPEG-TS/HLS start_time -> 0.0
+    // HLS .ts streams commonly start at PTS=1.4s or PTS=10s+ while .vtt/.srt
+    // subtitles ALWAYS start at 00:00:00.000!
+    // ------------------------------------------------------------------
+    double initStartSec = 0.0;
+    bool initHasStart = false;
+    if (fmtCtx->start_time != AV_NOPTS_VALUE) {
+        initStartSec = static_cast<double>(fmtCtx->start_time) / static_cast<double>(AV_TIME_BASE);
+        initHasStart = true;
+    } else if (vStream->start_time != AV_NOPTS_VALUE) {
+        initStartSec = static_cast<double>(vStream->start_time) * vTimeBase;
+        initHasStart = true;
+    } else if (audioIdx >= 0 && fmtCtx->streams[audioIdx]->start_time != AV_NOPTS_VALUE) {
+        initStartSec = static_cast<double>(fmtCtx->streams[audioIdx]->start_time) * aTimeBase;
+        initHasStart = true;
+    }
+
+    std::atomic<double> streamStartSec{initStartSec};
+    std::atomic<bool> hasStreamStart{initHasStart};
+    std::mutex startOriginMutex;
+
+    auto normalizePts = [&](double rawPts) -> double {
+        if (!hasStreamStart.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(startOriginMutex);
+            if (!hasStreamStart.load(std::memory_order_relaxed)) {
+                if (startPos <= 0.1 && rawPts > 0.5) {
+                    streamStartSec.store(rawPts, std::memory_order_relaxed);
+                }
+                hasStreamStart.store(true, std::memory_order_release);
+            }
+        }
+        double norm = rawPts - streamStartSec.load(std::memory_order_relaxed);
+        return norm < 0.0 ? 0.0 : norm;
+    };
+
     double dur = 0.0;
     if (fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0) {
         dur = static_cast<double>(fmtCtx->duration) / static_cast<double>(AV_TIME_BASE);
     }
-    durationSec_.store(dur);
-
-    {
+    if (!isCancelled()) {
+        durationSec_.store(dur);
         std::lock_guard<std::mutex> lock(infoMutex_);
         info_.width = vCtx->width;
         info_.height = vCtx->height;
@@ -507,30 +693,35 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     }
 
     if (startPos > 2.0 && (dur <= 0.0 || startPos < dur - 5.0)) {
-        int64_t ts = static_cast<int64_t>(startPos * AV_TIME_BASE);
+        double baseOffset = hasStreamStart.load() ? streamStartSec.load() : 0.0;
+        int64_t ts = static_cast<int64_t>((baseOffset + startPos) * AV_TIME_BASE);
         av_seek_frame(fmtCtx, -1, ts, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(vCtx);
         if (aCtx) avcodec_flush_buffers(aCtx);
-        audioClockSec_.store(startPos);
         videoClockSec_.store(startPos);
     }
-
-    const double vTimeBase = av_q2d(vStream->time_base);
-    const double aTimeBase = (audioIdx >= 0) ? av_q2d(fmtCtx->streams[audioIdx]->time_base) : 0.0;
 
     // Decoupled 3-thread state
     PacketQueue videoQ(kVideoQueueMax);
     PacketQueue audioQ(kAudioQueueMax);
+    {
+        std::lock_guard<std::mutex> lock(queueRegMutex_);
+        activeVideoQ_ = &videoQ;
+        activeAudioQ_ = &audioQ;
+    }
+
     std::atomic<bool> sessionStop{false};
     std::atomic<uint64_t> seekGen{0};
-    std::atomic<bool> hasAudioPts{false};
     std::atomic<bool> audioFinished{!audioReady};
     std::atomic<bool> videoFinished{false};
 
-    state_.store(paused_.load() ? PlayerState::Paused : PlayerState::Playing);
+    masterClock_.reset();
+    if (!isCancelled()) {
+        state_.store(paused_.load() ? PlayerState::Paused : PlayerState::Playing);
+    }
 
     // ------------------------------------------------------------------
-    // Audio decode + resample + SDL queue thread
+    // Thread 2: Audio decode + resample + SDL queue + MasterClock writer
     // ------------------------------------------------------------------
     std::thread audioThread;
     if (audioReady && aCtx && swrCtx) {
@@ -539,13 +730,12 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
             std::vector<int16_t> pcmScratch(kOutSampleRate * kOutChannels);
             uint64_t localSeekGen = seekGen.load(std::memory_order_acquire);
 
-            while (!stopRequested_.load(std::memory_order_relaxed) &&
-                   !sessionStop.load(std::memory_order_relaxed)) {
+            while (!isCancelled() && !sessionStop.load(std::memory_order_relaxed)) {
                 uint64_t curGen = seekGen.load(std::memory_order_acquire);
                 if (curGen != localSeekGen) {
                     avcodec_flush_buffers(aCtx);
                     flushAudioOutput();
-                    hasAudioPts.store(false, std::memory_order_release);
+                    masterClock_.reset();
                     localSeekGen = curGen;
                 }
 
@@ -554,19 +744,33 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                     continue;
                 }
 
-                if (sdlAudioDev_ != 0 && SDL_GetQueuedAudioSize(sdlAudioDev_) > kMaxQueuedAudioBytes) {
-                    SDL_Delay(5);
-                    continue;
+                {
+                    Uint32 qBytes = 0;
+                    {
+                        std::lock_guard<std::mutex> alock(audioDevMutex_);
+                        if (sdlAudioDev_ != 0) qBytes = SDL_GetQueuedAudioSize(sdlAudioDev_);
+                    }
+                    if (qBytes > kMaxQueuedAudioBytes) {
+                        SDL_Delay(5);
+                        continue;
+                    }
                 }
 
                 AVPacket* pkt = nullptr;
                 int pr = audioQ.pop(pkt, stopRequested_, sessionStop);
-                if (pr < 0) break;
+                if (pr < 0 || isCancelled()) {
+                    if (pkt) av_packet_free(&pkt);
+                    break;
+                }
                 if (pr == 0) {
-                    // Wait until queued audio finishes draining before marking finished
-                    while (sdlAudioDev_ != 0 && SDL_GetQueuedAudioSize(sdlAudioDev_) > 0 &&
-                           !stopRequested_.load() && !sessionStop.load() &&
+                    while (!isCancelled() && !sessionStop.load() &&
                            seekGen.load(std::memory_order_acquire) == localSeekGen) {
+                        Uint32 qBytes = 0;
+                        {
+                            std::lock_guard<std::mutex> alock(audioDevMutex_);
+                            if (sdlAudioDev_ != 0) qBytes = SDL_GetQueuedAudioSize(sdlAudioDev_);
+                        }
+                        if (qBytes == 0) break;
                         SDL_Delay(10);
                     }
                     if (seekGen.load(std::memory_order_acquire) != localSeekGen) continue;
@@ -579,8 +783,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                 }
 
                 if (avcodec_send_packet(aCtx, pkt) == 0) {
-                    while (!stopRequested_.load(std::memory_order_relaxed) &&
-                           !sessionStop.load(std::memory_order_relaxed) &&
+                    while (!isCancelled() && !sessionStop.load(std::memory_order_relaxed) &&
                            avcodec_receive_frame(aCtx, aFrame) == 0) {
                         int64_t delay = swr_get_delay(swrCtx, aCtx->sample_rate);
                         int outSamples = static_cast<int>(av_rescale_rnd(
@@ -596,30 +799,41 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                             const_cast<const uint8_t**>(aFrame->extended_data),
                             aFrame->nb_samples
                         );
-                        if (converted > 0 && sdlAudioDev_ != 0) {
+                        if (converted > 0) {
                             Uint32 outBytes = static_cast<Uint32>(converted * kOutChannels * sizeof(int16_t));
-                            while (SDL_GetQueuedAudioSize(sdlAudioDev_) > kMaxQueuedAudioBytes &&
-                                   !stopRequested_.load() && !sessionStop.load() && !paused_.load() &&
+                            while (!isCancelled() && !sessionStop.load() && !paused_.load() &&
                                    seekGen.load(std::memory_order_acquire) == localSeekGen) {
+                                Uint32 qBytes = 0;
+                                {
+                                    std::lock_guard<std::mutex> alock(audioDevMutex_);
+                                    if (sdlAudioDev_ != 0) qBytes = SDL_GetQueuedAudioSize(sdlAudioDev_);
+                                }
+                                if (qBytes <= kMaxQueuedAudioBytes) break;
                                 SDL_Delay(5);
                             }
-                            if (seekGen.load(std::memory_order_acquire) != localSeekGen) break;
+                            if (seekGen.load(std::memory_order_acquire) != localSeekGen || isCancelled()) break;
 
-                            SDL_QueueAudio(sdlAudioDev_, pcmScratch.data(), outBytes);
-                            Uint32 queuedBytes = SDL_GetQueuedAudioSize(sdlAudioDev_);
+                            Uint32 queuedBytes = 0;
+                            {
+                                std::lock_guard<std::mutex> alock(audioDevMutex_);
+                                if (sdlAudioDev_ != 0) {
+                                    SDL_QueueAudio(sdlAudioDev_, pcmScratch.data(), outBytes);
+                                    queuedBytes = SDL_GetQueuedAudioSize(sdlAudioDev_);
+                                }
+                            }
 
                             int64_t pts = aFrame->best_effort_timestamp;
                             if (pts != AV_NOPTS_VALUE) {
-                                double apts = static_cast<double>(pts) * aTimeBase;
-                                double endPts = apts + static_cast<double>(converted) / static_cast<double>(kOutSampleRate);
-                                double playClock = endPts - static_cast<double>(queuedBytes) / kAudioBytesPerSec;
-                                if (playClock < 0.0) playClock = 0.0;
-                                audioClockSec_.store(playClock, std::memory_order_release);
-                                hasAudioPts.store(true, std::memory_order_release);
+                                double normApts = normalizePts(static_cast<double>(pts) * aTimeBase);
+                                double endPts = normApts + static_cast<double>(converted) / static_cast<double>(kOutSampleRate);
+                                double playClock = std::max(0.0, endPts - static_cast<double>(queuedBytes) / kAudioBytesPerSec);
+                                masterClock_.update(playClock, monotonicNowSec());
                             } else {
-                                double nextClock = audioClockSec_.load(std::memory_order_relaxed) +
-                                                   static_cast<double>(converted) / static_cast<double>(kOutSampleRate);
-                                audioClockSec_.store(nextClock, std::memory_order_release);
+                                double cur = 0.0;
+                                if (masterClock_.get(false, monotonicNowSec(), cur)) {
+                                    masterClock_.update(cur + static_cast<double>(converted) / static_cast<double>(kOutSampleRate),
+                                                        monotonicNowSec());
+                                }
                             }
                         }
                     }
@@ -633,7 +847,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     }
 
     // ------------------------------------------------------------------
-    // Video decode + zero-sws_scale YUV420P fast path + adaptive skip
+    // Thread 3: Video decode + zero-sws_scale YUV420P fast path + skip
     // ------------------------------------------------------------------
     std::thread videoThread([&]() {
         AVFrame* vFrame = av_frame_alloc();
@@ -652,8 +866,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
         double ptsOriginSec = startPos;
         bool wallSynced = false;
 
-        while (!stopRequested_.load(std::memory_order_relaxed) &&
-               !sessionStop.load(std::memory_order_relaxed)) {
+        while (!isCancelled() && !sessionStop.load(std::memory_order_relaxed)) {
             uint64_t curGen = seekGen.load(std::memory_order_acquire);
             if (curGen != localSeekGen) {
                 avcodec_flush_buffers(vCtx);
@@ -670,7 +883,10 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
 
             AVPacket* pkt = nullptr;
             int pr = videoQ.pop(pkt, stopRequested_, sessionStop);
-            if (pr < 0) break;
+            if (pr < 0 || isCancelled()) {
+                if (pkt) av_packet_free(&pkt);
+                break;
+            }
             if (pr == 0) break;
 
             if (seekGen.load(std::memory_order_acquire) != localSeekGen) {
@@ -679,8 +895,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
             }
 
             if (avcodec_send_packet(vCtx, pkt) == 0) {
-                while (!stopRequested_.load(std::memory_order_relaxed) &&
-                       !sessionStop.load(std::memory_order_relaxed) &&
+                while (!isCancelled() && !sessionStop.load(std::memory_order_relaxed) &&
                        avcodec_receive_frame(vCtx, vFrame) == 0) {
                     if (seekGen.load(std::memory_order_acquire) != localSeekGen) break;
 
@@ -688,25 +903,24 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                     const int fh = vFrame->height;
                     if (fw <= 0 || fh <= 0) continue;
 
-                    double pts = videoClockSec_.load(std::memory_order_relaxed);
+                    double normPts = videoClockSec_.load(std::memory_order_relaxed);
                     if (vFrame->best_effort_timestamp != AV_NOPTS_VALUE) {
-                        pts = static_cast<double>(vFrame->best_effort_timestamp) * vTimeBase;
+                        normPts = normalizePts(static_cast<double>(vFrame->best_effort_timestamp) * vTimeBase);
                     }
-                    videoClockSec_.store(pts, std::memory_order_release);
+                    videoClockSec_.store(normPts, std::memory_order_release);
 
                     auto computeDelaySec = [&]() -> double {
                         double refClock = 0.0;
-                        if (audioReady && hasAudioPts.load(std::memory_order_acquire)) {
-                            refClock = audioClockSec_.load(std::memory_order_acquire);
-                        } else {
-                            if (!wallSynced) {
-                                wallOriginSec = monotonicNowSec();
-                                ptsOriginSec = pts;
-                                wallSynced = true;
-                            }
-                            refClock = ptsOriginSec + (monotonicNowSec() - wallOriginSec);
+                        if (audioReady && masterClock_.get(paused_.load(std::memory_order_relaxed), monotonicNowSec(), refClock)) {
+                            return normPts - refClock;
                         }
-                        return pts - refClock;
+                        if (!wallSynced) {
+                            wallOriginSec = monotonicNowSec();
+                            ptsOriginSec = normPts;
+                            wallSynced = true;
+                        }
+                        refClock = ptsOriginSec + (monotonicNowSec() - wallOriginSec);
+                        return normPts - refClock;
                     };
 
                     double delaySec = computeDelaySec();
@@ -714,12 +928,11 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                     // Adaptive catch-up prevents slow-motion video when decoding lags behind audio
                     if (delaySec < -0.12) {
                         vCtx->skip_frame = AVDISCARD_NONREF;
-                        continue; // Skip pixel copy + upload to snap right back onto audio clock
+                        continue;
                     } else if (delaySec >= -0.04) {
                         vCtx->skip_frame = AVDISCARD_DEFAULT;
                     }
 
-                    // Zero-sws_scale YUV420P fast path for <= 1080p streams (vast majority of HLS/MP4 movies!)
                     const bool isDirectYuv420 =
                         (vFrame->format == AV_PIX_FMT_YUV420P || vFrame->format == AV_PIX_FMT_YUVJ420P) &&
                         fw <= 1920 && fh <= 1080;
@@ -774,7 +987,6 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                         strideV = scaledFrame->linesize[2];
                     }
 
-                    // Copy rows into worker-local staging planes OUTSIDE frameMutex_
                     const int uvW = outW / 2;
                     const int uvH = outH / 2;
                     const size_t yBytes = static_cast<size_t>(outW) * static_cast<size_t>(outH);
@@ -787,10 +999,8 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                     copyPlaneRows(stageU.data(), uvW, srcU, strideU, uvW, uvH);
                     copyPlaneRows(stageV.data(), uvW, srcV, strideV, uvW, uvH);
 
-                    // Wait until presentation time (capped at 0.40s so initial offset snaps cleanly)
                     const double waitDeadline = monotonicNowSec() + 0.40;
-                    while (!stopRequested_.load(std::memory_order_relaxed) &&
-                           !sessionStop.load(std::memory_order_relaxed) &&
+                    while (!isCancelled() && !sessionStop.load(std::memory_order_relaxed) &&
                            !paused_.load(std::memory_order_relaxed) &&
                            seekGen.load(std::memory_order_acquire) == localSeekGen) {
                         double rem = computeDelaySec();
@@ -799,19 +1009,20 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                         SDL_Delay(2);
                     }
 
-                    if (seekGen.load(std::memory_order_acquire) != localSeekGen) break;
+                    if (seekGen.load(std::memory_order_acquire) != localSeekGen || isCancelled()) break;
 
-                    // O(1) vector swap into shared frame slot (< 1 microsecond lock hold!)
                     {
                         std::lock_guard<std::mutex> lock(frameMutex_);
-                        frameBuf_.width = outW;
-                        frameBuf_.height = outH;
-                        frameBuf_.yPlane.swap(stageY);
-                        frameBuf_.uPlane.swap(stageU);
-                        frameBuf_.vPlane.swap(stageV);
-                        frameBuf_.ptsSec = pts;
-                        frameBuf_.dirty = true;
-                        hasFirstFrame_.store(true, std::memory_order_release);
+                        if (!isCancelled()) {
+                            frameBuf_.width = outW;
+                            frameBuf_.height = outH;
+                            frameBuf_.yPlane.swap(stageY);
+                            frameBuf_.uPlane.swap(stageU);
+                            frameBuf_.vPlane.swap(stageV);
+                            frameBuf_.ptsSec = normPts;
+                            frameBuf_.dirty = true;
+                            hasFirstFrame_.store(true, std::memory_order_release);
+                        }
                     }
                 }
             }
@@ -826,21 +1037,21 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     });
 
     // ------------------------------------------------------------------
-    // Demux loop (runs on decodeThread_)
+    // Thread 1: Demux loop (runs on persistent controllerThread_)
     // ------------------------------------------------------------------
     AVPacket* pkt = av_packet_alloc();
     bool eofReached = false;
 
-    while (!stopRequested_.load(std::memory_order_relaxed) && sessionId == sessionCounter_.load()) {
+    while (!isCancelled()) {
         if (seekRequested_.exchange(false)) {
             double target = seekTargetSec_.load();
-            int64_t ts = static_cast<int64_t>(target * AV_TIME_BASE);
+            double baseOffset = hasStreamStart.load() ? streamStartSec.load() : 0.0;
+            int64_t ts = static_cast<int64_t>((baseOffset + target) * AV_TIME_BASE);
             if (av_seek_frame(fmtCtx, -1, ts, AVSEEK_FLAG_BACKWARD) >= 0) {
                 videoQ.flush();
                 audioQ.flush();
-                audioClockSec_.store(target, std::memory_order_release);
+                masterClock_.reset();
                 videoClockSec_.store(target, std::memory_order_release);
-                hasAudioPts.store(false, std::memory_order_release);
                 seekGen.fetch_add(1, std::memory_order_release);
             }
             continue;
@@ -857,10 +1068,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                 eofReached = true;
                 videoQ.markEof();
                 audioQ.markEof();
-                // Wait for video & audio queues to finish playing unless user seeks/stops
-                while (!stopRequested_.load(std::memory_order_relaxed) &&
-                       !seekRequested_.load(std::memory_order_relaxed) &&
-                       sessionId == sessionCounter_.load() &&
+                while (!isCancelled() && !seekRequested_.load(std::memory_order_relaxed) &&
                        (!videoFinished.load() || !audioFinished.load())) {
                     SDL_Delay(20);
                 }
@@ -870,7 +1078,7 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
                 }
                 break;
             }
-            if (stopRequested_.load()) break;
+            if (isCancelled()) break;
             SDL_Delay(10);
             continue;
         }
@@ -897,6 +1105,12 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     if (videoThread.joinable()) videoThread.join();
     if (audioThread.joinable()) audioThread.join();
 
+    {
+        std::lock_guard<std::mutex> lock(queueRegMutex_);
+        if (activeVideoQ_ == &videoQ) activeVideoQ_ = nullptr;
+        if (activeAudioQ_ == &audioQ) activeAudioQ_ = nullptr;
+    }
+
     av_packet_free(&pkt);
     if (swrCtx) swr_free(&swrCtx);
     if (aCtx) avcodec_free_context(&aCtx);
@@ -904,11 +1118,11 @@ bool MediaPlayer::openAndPlayUrl(uint64_t sessionId, const std::string& url, boo
     avformat_close_input(&fmtCtx);
     closeAudioOutput();
 
-    if (eofReached && !stopRequested_.load()) {
+    if (eofReached && !isCancelled()) {
         state_.store(PlayerState::Ended);
         return true;
     }
-    return hasFirstFrame_.load() || stopRequested_.load();
+    return hasFirstFrame_.load() || isCancelled();
 }
 
 void MediaPlayer::render(SDL_Renderer* renderer, int screenW, int screenH) {
@@ -921,7 +1135,6 @@ void MediaPlayer::render(SDL_Renderer* renderer, int screenW, int screenH) {
     int fh = 0;
     bool hasNewFrame = false;
     {
-        // O(1) swap out of frameMutex_ (< 1 microsecond!) so GPU upload never stalls videoThread
         std::lock_guard<std::mutex> lock(frameMutex_);
         if (frameBuf_.width > 0 && frameBuf_.height > 0) {
             fw = frameBuf_.width;

@@ -353,4 +353,35 @@ const SubtitleCue* SubtitleTrack::findCue(double timeSec, double offsetSec) cons
     return nullptr;
 }
 
+std::vector<std::string> SubtitleTrack::findActiveLines(double timeSec, double offsetSec) const {
+    std::vector<std::string> result;
+    if (cues_.empty()) return result;
+    double t = timeSec + offsetSec;
+    if (t < 0.0) return result;
+
+    auto it = std::upper_bound(cues_.begin(), cues_.end(), t, [](double val, const SubtitleCue& cue) {
+        return val < cue.startSec;
+    });
+
+    std::vector<const SubtitleCue*> active;
+    while (it != cues_.begin()) {
+        --it;
+        if (t <= it->endSec) {
+            active.push_back(&(*it));
+        } else if (t - it->startSec > 30.0) {
+            break;
+        }
+    }
+    if (active.empty()) return result;
+
+    std::reverse(active.begin(), active.end());
+    for (const SubtitleCue* cue : active) {
+        for (const std::string& line : cue->lines) {
+            result.push_back(line);
+            if (result.size() >= 4) return result;
+        }
+    }
+    return result;
+}
+
 } // namespace zonafilme

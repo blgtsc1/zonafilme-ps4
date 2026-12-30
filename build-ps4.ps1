@@ -10,7 +10,7 @@ param(
     [string]$TitleId = "ZNFL00001",
     [string]$ContentId = "IV0000-ZNFL00001_00-ZONAFILMEPS4HBRW",
     [string]$AppTitle = "ZonaFilme PS4",
-    [string]$AppVersion = "01.00",
+    [string]$AppVersion = "01.01",
     [switch]$Clean
 )
 
